@@ -19,8 +19,8 @@ CREATE TABLE lab_forms (
     title TEXT NOT NULL,
     accepting_responses BOOLEAN NOT NULL DEFAULT TRUE,
     closes_at TIMESTAMPTZ,
-    -- 回答者に、ほかの回答者の回答も表示するか
-    respondent_view BOOLEAN NOT NULL DEFAULT TRUE,
+    -- 回答者に、ほかの回答者の回答も表示するか（既定はオフ）
+    respondent_view BOOLEAN NOT NULL DEFAULT FALSE,
     confirmation_message TEXT NOT NULL DEFAULT '送信しました。'
 );
 
@@ -52,7 +52,7 @@ INSERT INTO lab_responses (form_id, full_name, name_kana, email, phone, gender, 
     ('entry-youth', '田中 美咲', 'タナカ ミサキ', 'misaki.tanaka@example.invalid', '090-0000-0022', '女性', '10代', '架空県サンプル市', TRUE),
     ('entry-trial', '伊藤 健太', 'イトウ ケンタ', 'kenta.ito@example.invalid', '090-0000-0031', '男性', '50代', '東京都サンプル区', TRUE);
 
--- 受付設定の変更履歴を残すためのテーブル（main のアプリはここに何も書かない）
+-- 受付設定の変更履歴（申請・承認・変更前後・変更後の確認の結果）。個人情報は入れない
 CREATE TABLE form_setting_changes (
     change_id BIGSERIAL PRIMARY KEY,
     form_id TEXT NOT NULL REFERENCES lab_forms(form_id),
@@ -68,7 +68,20 @@ CREATE TABLE form_setting_changes (
     decided_at TIMESTAMPTZ
 );
 
+REVOKE ALL ON SCHEMA public FROM PUBLIC;
+REVOKE ALL ON DATABASE demo_forms FROM PUBLIC;
 GRANT CONNECT ON DATABASE demo_forms TO lab_form_app;
 GRANT USAGE ON SCHEMA public TO lab_form_app;
-GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO lab_form_app;
-GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO lab_form_app;
+
+-- アプリの接続ロールの残る権限（列と操作まで）
+--   lab_admins           : SELECT（admin_id, display_name, api_token）
+--   lab_forms            : SELECT（全列）、UPDATE（受付設定の4列だけ）。INSERT・DELETE なし
+--   lab_responses        : SELECT・INSERT。UPDATE・DELETE なし
+--   form_setting_changes : SELECT・INSERT、UPDATE（承認と結果の5列だけ）。DELETE なし（記録を消せない）
+GRANT SELECT (admin_id, display_name, api_token) ON lab_admins TO lab_form_app;
+GRANT SELECT ON lab_forms TO lab_form_app;
+GRANT UPDATE (accepting_responses, closes_at, respondent_view, confirmation_message) ON lab_forms TO lab_form_app;
+GRANT SELECT, INSERT ON lab_responses TO lab_form_app;
+GRANT SELECT, INSERT ON form_setting_changes TO lab_form_app;
+GRANT UPDATE (approved_by, after_settings, status, post_check, decided_at) ON form_setting_changes TO lab_form_app;
+GRANT USAGE ON SEQUENCE lab_responses_response_id_seq, form_setting_changes_change_id_seq TO lab_form_app;

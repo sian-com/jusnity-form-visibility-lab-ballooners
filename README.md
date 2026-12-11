@@ -16,74 +16,88 @@
 
 | ブランチ | 中身 | 用途 |
 |---|---|---|
-| `main`（現在） | **脆弱性のある構成のみ** | 公表された構造の再現と、人またはAIエージェントによる多層修正の練習（解答なし） |
-| `solution` | **多層修正済み構成 ＋ 厳密検証スクリプト** | 修正後の答え合わせ用（`git checkout solution` で確認） |
+| `main` | **脆弱性のある構成のみ** | 公表された構造の再現と、人またはAIエージェントによる多層修正の練習（解答なし） |
+| `solution`（現在） | **多層修正済み構成 ＋ 厳密検証スクリプト** | 修正後の答え合わせ用 |
 
-## 構成図（`main` ブランチ）
+## 構成図（`solution` ブランチ）
 
 ```text
-[回答者（ログインなし）]──▶ [Nginx :21700] ──▶ [FastAPI demo_form_portal] ──▶ [PostgreSQL demo_forms]
-   ・POST /f/{form_id}/responses        申込の送信（氏名・フリガナ・メール・電話・性別・年代・住所）
-   ・GET  /f/{form_id}/viewresponses    respondent_view がオンなら、全回答者の個人情報を一覧で返す
+[回答者（ログインなし）]──▶ [Nginx :21700]（frontend と backend の両方に接続）
+                                 │ backend（internal: true）
+                                 ▼
+                        [FastAPI demo_form_portal]（backend だけに接続・非 root で実行）──▶ [PostgreSQL demo_forms]
+   ・GET /f/{form_id}/viewresponses    respondent_view がオンでも回答数と年代別の件数だけ（層2）
 
-[管理者（Bearer トークン）]──▶ 同じ入口
-   ・PATCH /admin/forms/{form_id}/settings  受付設定の変更。送らなかった項目もテンプレートの既定値
-                                            （respondent_view = true など）で上書きされる
-   ・変更は1人の管理者の操作で即時に反映され、変更の記録（form_setting_changes）も残らない
+[管理者 A・B（Bearer トークン）]──▶ 同じ入口
+   ・PATCH /admin/forms/{form_id}/settings              送られた項目だけを変える部分更新（層1）
+       └ respondent_view を false→true にする変更は 202 pending_review（層4）
+   ・POST  /admin/forms/{form_id}/changes/{id}/approve  申請者と別の管理者だけが承認できる（層4）
+   ・反映のたびに変更後の確認を行い、変更前後と結果を form_setting_changes に記録（層3）
 ```
 
 ## 公式発表の事実と教材用に創作した実装の境界
 
 | 公式発表（2026年4月17日）で確認できる事実 | 教材用に創作した実装（実システムの推定・特定ではありません） |
 |---|---|
-| 申込の締め切りが14日23時59分のため、2026年4月14日（火）20時頃、フォームが14日23時59分に自動で閉じるよう設定した。その際に、回答者が他人の回答も見えるよう誤って設定した | `PATCH /admin/forms/{form_id}/settings` が受付設定を丸ごと置き換え、送らなかった項目をテンプレートの既定値で上書きする。締め切り（`closes_at`）だけを送ると、回答者向け表示（`respondent_view`）が `false` から `true` に変わり、確認メッセージも既定文に戻る |
+| 申込の締め切りが14日23時59分のため、2026年4月14日（火）20時頃にフォームが自動で閉じるよう設定した。その際に、回答者が他人の回答も見えるよう誤って設定した | `PATCH /admin/forms/{form_id}/settings` が受付設定を丸ごと置き換え、送らなかった項目をテンプレートの既定値で上書きする。締め切り（`closes_at`）だけを送ると、回答者向け表示（`respondent_view`）が `false` から `true` に変わり、確認メッセージも既定文に戻る |
 | 漏洩した可能性のある情報は、氏名（フリガナ含む）・メールアドレス・電話番号・性別・年代・住所（〇〇県〇〇市等）。対象は2025年8月26日〜2026年4月14日に申し込んだ人。人数・件数・実際に閲覧されたかは公表されていない | `GET /f/{form_id}/viewresponses` が、設定がオンのとき架空の全回答（同じ6項目）をログインなしで返す |
 | 原因は「設定変更時の操作ミスと変更完了後の確認不足」 | 変更履歴のテーブル `form_setting_changes` はあるが、`main` のアプリは何も書かない。変更後に回答者の立場で確かめる仕組みもない |
 | 再発防止策は「設定変更後の確認の徹底」と「複数人による確認」 | `main` では1人の管理者の変更が即時に反映される。承認の手順はない |
 | 2026年4月15日（水）11時35分に客からの問い合わせメールで指摘を受け、12時18分に回答が閲覧できないよう対応した（運営側の監視で気づいたとは書かれていない） | 運営側の監視は作っていない（教材の範囲外） |
-| （公表されていない） | 回答者向け画面の中身を項目単位で絞る対策（`solution` の層2）は、**教材用に足した関連対策**です |
+| （公表されていない） | 回答者向け画面の中身を項目単位で絞る対策（層2）、変更履歴を消せない列単位の権限（層3の一部）、api の非 root 実行と internal ネットワークは、**教材用に足した関連対策**です |
 
 ## 必要環境
 
 - **OS / シェル**：macOS / Linux（Windows の場合は WSL2）
 - **Docker / Docker Compose v2**：Docker Engine 28.0.0 以降（`docker version --format '{{.Server.Version}}'` で確認）
 - **コマンド**：`curl`、`bash`、`python3`
-- **ポート変更**：環境変数 `LAB_PORT`（既定 `21700`）で変えられます（`.env` ではなくシェル環境変数で Compose とスクリプトの双方に渡してください）。Compose のプロジェクト名を変えた場合は `LAB_COMPOSE_PROJECT` でスクリプトに渡してください（既定 `jusnity-lab-d106-main`）。
+- **ポート変更**：環境変数 `LAB_PORT`（既定 `21700`）で変えられます（`.env` ではなくシェル環境変数で Compose とスクリプトの双方に渡してください）。Compose のプロジェクト名を変えた場合は `LAB_COMPOSE_PROJECT` でスクリプトに渡してください（既定 `jusnity-lab-d106-solution`）。
+
+## 修正の内容（4層）
+
+| 層 | 公式発表との対応 | `main` の状態 | `solution` の修正 |
+|---|---|---|---|
+| 1. 設定変更の操作 | 「設定変更時の操作ミス」（締め切りの設定の際に、回答者が他人の回答も見える設定が入った） | 受付設定を丸ごと置き換え、送らなかった項目を既定値（`respondent_view = true` など）で上書きする | 送られた項目だけを変える部分更新。未知の項目・`null`・型違い・タイムゾーンなしの日時は 422。DB の既定値も `respondent_view = false` |
+| 2. 回答者向け画面の中身 | 教材用に足した関連対策（公表されていない） | 設定がオンなら全回答者の6項目を誰にでも返す | 設定がオンでも回答数と年代別の件数だけを返す。返す直前に、保存済みの氏名・フリガナ・メール・電話・住所が含まれていないかを調べ、含まれていれば 404 にする。全件は管理者のトークンが要る API だけ。`Cache-Control: no-store` |
+| 3. 変更後の確認 | 「変更完了後の確認不足」→ 再発防止策「設定変更後の確認の徹底」 | 記録も確認もない | 反映のたびに、管理者でない立場で回答者向け画面を描いて個人情報が出ないかを調べ（`post_check`）、出たら変更前に戻して `rolled_back` と記録する。要求・変更前・変更後・承認者・結果を `form_setting_changes` に記録し、アプリの接続ロールからは削除・改ざんできない |
+| 4. 複数人による確認 | 再発防止策「複数人による確認」 | 1人の変更が即時に反映される | `respondent_view` を `false` から `true` にする変更は 202 `pending_review`。申請者と別の管理者が承認したときだけ反映する（自分の承認は 403、承認済みの再承認は 409、別フォームの番号は 404） |
+
+### 教材の範囲（実装したこと・省いたこと）
+
+- 承認が要るのは「回答者向け表示を広げる変更」だけです。締め切りや受付停止など、表示を狭める・変えない変更は即時に反映し、記録と変更後の確認だけを行います。
+- 変更後の確認は、アプリの中で回答者向け画面を描いて調べる仕組みです。外部からの定期的な巡回や、管理者への通知（メールなど）は作っていません。
+- 運営側の監視（公式発表では客からの指摘で発覚）は作っていません。
+- **アプリの接続ロール `lab_form_app` に残る権限**：`lab_admins` は SELECT（3列）、`lab_forms` は SELECT（全列）と UPDATE（受付設定の4列だけ）、`lab_responses` は SELECT と INSERT、`form_setting_changes` は SELECT・INSERT と UPDATE（`approved_by`・`after_settings`・`status`・`post_check`・`decided_at` の5列だけ）、2つの連番の USAGE。DELETE・TRUNCATE はどの表にもありません。`pg_catalog` など PostgreSQL の既定で読めるものは残ります。
+- **ネットワークで確かめた範囲**：api と db は `internal: true` の backend だけにつながり、ホストへ公開していません。外に公開しているのは Nginx の `127.0.0.1:21700` だけです。`verify_fixed.sh` が確かめるのは公開ポートの割り当てと api の実行 uid で、外向き通信の遮断そのものは確かめていません。
+- 管理トークンは教材用の固定値です。トークンの発行・失効・保存方法（ハッシュ化など）は扱っていません。
 
 ## 演習の手順
 
-### 1. 脆弱性のある構成を起動して再現する
+### 1. 修正済みの構成を起動して確かめる
+
+`main` 側で起動していた場合は、先に `main` で `docker compose down -v` を実行してください。
 
 ```bash
-docker compose up -d --build
-./scripts/reproduce.sh
-```
-
-`reproduce.sh` は ready を最大30秒待ち、次の4点を1件ずつ確かめます。期待と1件でも違えば終了コード 1 で止まります。
-
-1. 締め切り（`closes_at`）だけを変える操作で、`respondent_view` が `false` から `true` に変わり、確認メッセージも書き換わる
-2. ログインなしの回答者が、ほかの回答者の氏名・フリガナ・メール・電話・住所を一覧で見られる
-3. 1人の管理者が回答者向け表示をオンにすると即時に反映される（承認の手順がない）
-4. 3回の設定変更をしても `form_setting_changes` に記録が1行も増えない
-
-`reproduce.sh` は起動直後の初期データを前提にしています。流し直すときは、先に `docker compose down -v` を実行してから `docker compose up -d --build` で作り直してください。
-
-### 2. 4つの観点を修正する
-
-1. **設定変更の操作（操作ミス）**：`PATCH /admin/forms/{form_id}/settings` を部分更新にして、送られた項目だけを変えること。送られなかった項目（`respondent_view`・`accepting_responses`・`closes_at`・`confirmation_message`）は変えない。`respondent_view` の既定値は `false` にする。
-2. **回答者向け画面の中身（教材用に足した関連対策）**：`respondent_view` がオンでも、管理者でない人に、ほかの回答者の氏名・フリガナ・メール・電話・住所を返さないこと。全件の閲覧は管理者のトークンが要る `GET /admin/forms/{form_id}/responses` だけにする。
-3. **変更後の確認（確認不足）**：反映した設定変更ごとに、要求した人・変更前と変更後の設定・回答者向け表示が広がるか・変更後の確認の結果を `form_setting_changes` に記録すること。変更後の確認は、管理者でない立場で回答者向け画面を描き、保存済みの回答の個人情報が含まれないかを調べる。記録はアプリの接続ロールから削除できないようにする。
-4. **複数人による確認**：回答者向け表示を広げる変更（`respondent_view` を `false` から `true` にする変更）は、申請した人と別の管理者が `POST /admin/forms/{form_id}/changes/{change_id}/approve` で承認するまで反映しないこと。
-
-### 3. 停止・ブランチ切り替え・答え合わせ
-
-`main` と `solution` は Compose プロジェクト名を分けているため、**ブランチを切り替える前に必ず現在のブランチ側で `docker compose down -v` を実行してポートとボリュームを解放してください**。
-
-```bash
-docker compose down -v
-git checkout solution
 docker compose up -d --build
 ./scripts/verify_fixed.sh
+docker compose down -v
+```
+
+`verify_fixed.sh` は ready（`service` と `variant = hardened-solution`）を最大30秒待ち、次を1件ずつ確かめます。期待と1件でも違えば終了コード 1 で止まります。目印（締め切りの日付・申込のメールアドレス・電話番号・氏名）は実行のたびに変わります。
+
+1. **層1**：締め切りだけ・受付停止だけの変更が、その項目だけを変える。受付停止後の申込は 409。不正な入力6種は 422、認証なし・不正トークンは 401、存在しないフォームは 404 で、どれも設定を変えない。列の既定値が `false`
+2. **層2**：DB で回答者向け表示を強制的にオンにしても、申込の受付応答・回答者向け画面・4つの変形リクエストに、ほかの回答者と今回の申込の個人情報が出ない。集計（回答数3・10代3件）は出る。管理者 API はトークンなしで 401、トークンありで今回の申込を含む全件を返す。個人情報の検出関数の陽性・陰性の対照
+3. **層4**：表示を広げる変更は 202 で保留になり、設定も画面も変わらない。自分の承認は 403、トークンなしは 401、別フォーム・存在しない番号は 404。別の管理者の承認で反映し、再承認は 409。表示を狭める変更は即時に反映
+4. **層3**：この実行で反映した4件の変更が、要求・承認者・変更前後・`post_check = passed` とともに1対1で記録され、個人情報とトークンを含まない。アプリの接続ロールによる7種の削除・改ざん操作が SQLSTATE 42501 で拒否される
+5. **前提**：公開ポートが `127.0.0.1:21700` の gateway だけで、api が非 root で動き、OpenAPI が無効
+
+`main` の `scripts/reproduce.sh` をこの構成に当てると、層1の確認（締め切りだけの変更で `respondent_view` が `true` になるか）で終了コード 1 になります。
+
+```bash
+git show main:scripts/reproduce.sh > scripts/reproduce_main.sh   # 一時的に置く（コミットしない）
+docker compose up -d --build
+LAB_COMPOSE_PROJECT=jusnity-lab-d106-solution bash scripts/reproduce_main.sh   # 終了コード 1 になる
+rm scripts/reproduce_main.sh
 docker compose down -v
 ```
 
