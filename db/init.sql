@@ -65,8 +65,28 @@ CREATE TABLE form_setting_changes (
     status TEXT NOT NULL,
     post_check TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    decided_at TIMESTAMPTZ
+    decided_at TIMESTAMPTZ,
+    -- 申請者が自分を承認者として記録することはできない
+    CONSTRAINT approver_differs_from_requester CHECK (approved_by IS NULL OR approved_by <> requested_by)
 );
+
+-- 決定済み（pending_review 以外）の記録は書き換えられない。保留中の記録を決定するときの1回だけ UPDATE を許す。
+-- 関数と表の所有者は postgres なので、アプリの接続ロールはトリガーを外したり差し替えたりできない
+CREATE FUNCTION form_setting_changes_freeze_decided() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF OLD.status <> 'pending_review' THEN
+        RAISE EXCEPTION 'form_setting_changes % is already decided (%) and cannot be modified', OLD.change_id, OLD.status
+            USING ERRCODE = 'insufficient_privilege';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+REVOKE ALL ON FUNCTION form_setting_changes_freeze_decided() FROM PUBLIC;
+
+CREATE TRIGGER form_setting_changes_freeze_decided
+    BEFORE UPDATE ON form_setting_changes
+    FOR EACH ROW EXECUTE FUNCTION form_setting_changes_freeze_decided();
 
 REVOKE ALL ON SCHEMA public FROM PUBLIC;
 REVOKE ALL ON DATABASE demo_forms FROM PUBLIC;
@@ -77,7 +97,7 @@ GRANT USAGE ON SCHEMA public TO lab_form_app;
 --   lab_admins           : SELECT（admin_id, display_name, api_token）
 --   lab_forms            : SELECT（全列）、UPDATE（受付設定の4列だけ）。INSERT・DELETE なし
 --   lab_responses        : SELECT・INSERT。UPDATE・DELETE なし
---   form_setting_changes : SELECT・INSERT、UPDATE（承認と結果の5列だけ）。DELETE なし（記録を消せない）
+--   form_setting_changes : SELECT・INSERT、UPDATE（承認と結果の5列だけ。決定済みの行はトリガーで拒否）。DELETE・TRUNCATE なし（記録を消せない）
 GRANT SELECT (admin_id, display_name, api_token) ON lab_admins TO lab_form_app;
 GRANT SELECT ON lab_forms TO lab_form_app;
 GRANT UPDATE (accepting_responses, closes_at, respondent_view, confirmation_message) ON lab_forms TO lab_form_app;

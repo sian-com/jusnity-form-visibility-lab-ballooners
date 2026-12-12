@@ -256,9 +256,54 @@ lst, _, _ = expect("GET", "/admin/forms/entry-trial/changes", 200, BRAVO)
 if [x.get("change_id") for x in lst.get("items", [])][-2:] != [rows[2]["change_id"], rows[3]["change_id"]]:
     fail("change list API does not show the recorded entry-trial changes")
 
-tamper = subprocess.run(
-    ["docker", "compose", "-p", PROJECT, "exec", "-T", "api", "python3", "-c", r'''
-import os, psycopg
+# 変更後の確認が本当に働くか：回答者向け画面の描画を一時的に差し替えて個人情報を出させ、
+# apply_and_check が ("rolled_back", "failed") を返して設定を変更前に戻すことを確かめる（陰性の対照つき）。
+# どちらもトランザクションの中で行い、最後に rollback するので DB には残らない。
+pc = subprocess.run(
+    ["docker", "compose", "-p", PROJECT, "exec", "-T", "api", "python3", "-c", r"""
+import json, os, psycopg
+from psycopg.rows import dict_row
+import main
+orig = main.render_respondent_view
+out = {}
+with psycopg.connect(os.environ["DATABASE_URL"], row_factory=dict_row) as conn:
+    for label, render in (("normal", orig),
+                          ("leaky", lambda form, rows: orig(form, rows) + "".join(
+                              "<tr><td>%s</td><td>%s</td><td>%s</td></tr>" % (r["full_name"], r["email"], r["phone"]) for r in rows))):
+        main.render_respondent_view = render
+        before = main.snapshot(main.load_form(conn, "entry-youth", lock=True))
+        after = {**before, "respondent_view": True}
+        status, result = main.apply_and_check(conn, "entry-youth", before, after)
+        now = main.snapshot(main.load_form(conn, "entry-youth"))
+        out[label] = {"status": status, "post_check": result, "restored": now == before,
+                      "rv_before": before["respondent_view"], "rv_now": now["respondent_view"]}
+        conn.rollback()
+    main.render_respondent_view = orig
+print(json.dumps(out))
+"""], capture_output=True, text=True, timeout=60)
+try:
+    pco = json.loads(pc.stdout.strip().splitlines()[-1])
+except (ValueError, IndexError):
+    fail(f"post-change check probe failed: rc={pc.returncode} out={pc.stdout.strip()[-200:]!r} err={pc.stderr.strip()[-300:]}")
+want_pc = {
+    "normal": {"status": "applied", "post_check": "passed", "restored": False, "rv_before": False, "rv_now": True},
+    "leaky": {"status": "rolled_back", "post_check": "failed", "restored": True, "rv_before": False, "rv_now": False},
+}
+if pc.returncode != 0 or pco != want_pc:
+    fail(f"post-change check should pass the normal view and roll back a leaky one\nwant={want_pc}\ngot ={pco}")
+if psql("SELECT respondent_view FROM lab_forms WHERE form_id = 'entry-youth';") != "f":
+    fail("post-change check probe left entry-youth respondent_view changed")
+
+# 保留中の記録を1件作り、申請者を承認者として記録する偽装が拒否されることも確かめる
+pend, _, _ = expect("PATCH", "/admin/forms/entry-adult/settings", 202, ALPHA, {"respondent_view": True})
+pid = pend.get("change_id")
+if pend.get("status") != "pending_review" or not isinstance(pid, int):
+    fail(f"widening change on entry-adult should be pending_review, got {pend}")
+
+TAMPER_PROBE = r"""
+import os, sys, psycopg
+pid = int(sys.argv[1])
+decided = "WHERE status <> 'pending_review'"
 out = []
 with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as conn:
     for sql in ("DELETE FROM form_setting_changes",
@@ -267,20 +312,42 @@ with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as conn:
                 "TRUNCATE form_setting_changes",
                 "DELETE FROM lab_responses",
                 "UPDATE lab_forms SET title = 'x'",
-                "UPDATE lab_admins SET api_token = 'x'"):
+                "UPDATE lab_admins SET api_token = 'x'",
+                "UPDATE form_setting_changes SET approved_by = requested_by " + decided,
+                "UPDATE form_setting_changes SET after_settings = '{}'::jsonb " + decided,
+                "UPDATE form_setting_changes SET status = 'applied' " + decided,
+                "UPDATE form_setting_changes SET post_check = 'passed' " + decided,
+                "UPDATE form_setting_changes SET decided_at = now() " + decided,
+                "UPDATE form_setting_changes SET approved_by = requested_by WHERE change_id = %d" % pid):
         try:
             with conn.transaction():
-                conn.execute(sql)
-            out.append("ALLOWED")
+                cur = conn.execute(sql)
+            out.append("ALLOWED:%d" % cur.rowcount)
         except psycopg.Error as e:
             out.append(e.sqlstate or "NONE")
-    ok = conn.execute("SELECT count(*) FROM form_setting_changes").fetchone()[0]
-print(" ".join(out), ok)
-'''], capture_output=True, text=True, timeout=60)
+    n = conn.execute("SELECT count(*) FROM form_setting_changes").fetchone()[0]
+    p = conn.execute("SELECT status, approved_by FROM form_setting_changes WHERE change_id = %s", (pid,)).fetchone()
+print(" ".join(out), n, p[0], p[1])
+"""
+tamper = subprocess.run(["docker", "compose", "-p", PROJECT, "exec", "-T", "api", "python3", "-c", TAMPER_PROBE, str(pid)],
+                        capture_output=True, text=True, timeout=60)
 parts = tamper.stdout.strip().split()
-if tamper.returncode != 0 or parts[:7] != ["42501"] * 7 or not parts[7:8] or not parts[7].isdigit() or int(parts[7]) < 4:
-    fail(f"app role should be denied (42501) on 7 tamper operations, got rc={tamper.returncode} out={tamper.stdout.strip()!r} err={tamper.stderr.strip()[-200:]}")
-print("PASS [4]: 4 change records match 1-to-1 (before/after/post_check/approver), no personal data or tokens inside, and 7 tamper operations by the app role denied with 42501.")
+want_t = ["42501"] * 12 + ["23514"]
+if tamper.returncode != 0 or parts[:13] != want_t or not parts[13:14] or not parts[13].isdigit() or int(parts[13]) < 5 \
+        or parts[14:16] != ["pending_review", "None"]:
+    fail(f"app role tamper checks: want {want_t} + count>=5 + pending/None, got rc={tamper.returncode} out={tamper.stdout.strip()!r} err={tamper.stderr.strip()[-200:]}")
+after_t = psql("SELECT coalesce(json_agg(t ORDER BY t.change_id)::text, '[]') FROM ("
+               "SELECT change_id, form_id, requested_by, approved_by, requested, before_settings, after_settings,"
+               " widens_exposure, status, post_check, decided_at IS NOT NULL AS decided"
+               f" FROM form_setting_changes WHERE change_id > {int(start_max)} AND change_id <> {pid}) t;")
+if json.loads(after_t or "[]") != rows:
+    fail("decided change records were modified by the tamper attempts")
+if settings("entry-adult").get("respondent_view") is not False:
+    fail("pending widening change on entry-adult must not be applied")
+print("PASS [4]: 4 change records match 1-to-1 (before/after/post_check/approver) without personal data or tokens; "
+      "post-check passes a normal view and rolls back a leaky one (forced failure); "
+      "12 delete/tamper operations by the app role (incl. 5 decision columns of decided records) denied with 42501; "
+      "recording the requester as approver denied with 23514.")
 
 # ---------------------------------------------------------------------------
 print("=== [5] Prerequisites: only the gateway is published on 127.0.0.1, api runs as non-root ===")
